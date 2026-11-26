@@ -1,0 +1,147 @@
+---
+title: Remote GUI Apps over waypipe and SSH
+dateUpdated: '2026-11-26'
+description:
+  Collection of hints for running GUI apps over waypipe and SSH on
+  hosts without a desktop login: ssh-agent exports for non-login
+  shells, keyring unlock, and portal backends.
+---
+
+## Overview
+
+`waypipe ssh <host> <app>` runs GUI apps on a remote host and forwards
+their Wayland display to the local compositor. It works even when the
+remote host has no graphical login (e.g. it sits at the GDM greeter),
+but such sessions miss parts of a normal desktop environment:
+
+* non-login shells do not source `~/.profile`, so `SSH_AUTH_SOCK` is
+  never exported;
+* non-interactive sessions (`ssh <host> <command>`) source nothing at
+  all;
+* the login keyring stays locked, as no one logged in to unlock it;
+* the D-Bus activated `xdg-desktop-portal` has no desktop session and
+  loads no portal backends.
+
+The sections below address these one by one. They were tested on
+NixOS 26.05 with the OpenSSH agent from home-manager.
+
+## SSH Agent for Non-Login Shells
+
+The ssh-agent socket lives at `$XDG_RUNTIME_DIR/ssh-agent`. Login
+shells get the export from `~/.profile`; terminal tabs and other
+non-login shells do not, so ssh re-prompts for passphrases. Add the
+export to the interactive shell rc, e.g. `~/.bashrc`:
+
+```bash
+if [ -z "$SSH_AUTH_SOCK" -o -z "$SSH_CONNECTION" ]; then
+  export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/ssh-agent"
+  # Or on Debian 13:
+  # export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/openssh_agent"
+fi
+```
+
+The guard keeps agents forwarded via `ssh -A` intact.
+
+## SSH Agent for Non-Interactive Sessions
+
+`ssh <host> <command>` starts a shell that sources neither
+`~/.profile` nor `~/.bashrc`, so the export above never runs. Instead,
+point the ssh client itself at the agent socket via `~/.ssh/config`:
+
+```text
+AddKeysToAgent yes
+Match exec "test -z \"$SSH_AUTH_SOCK\""
+  IdentityAgent ${XDG_RUNTIME_DIR}/ssh-agent
+```
+
+`IdentityAgent` accepts environment variable expansion, so
+`${XDG_RUNTIME_DIR}` is resolved by OpenSSH at runtime. The `Match
+exec` guard applies it only when no agent is already in the
+environment, preserving forwarded agents.
+
+On NixOS the agent itself comes from home-manager
+(`services.ssh-agent.enable`), and the file is generated with
+`programs.ssh.settings`.
+
+## Unlocking the Keyring
+
+Headless sessions inherit a locked login keyring, so apps cannot
+decrypt stored tokens (Chrome logs "Failed to decrypt token") and the
+Secret portal cannot serve. On NixOS, unlock the keyring on password
+ssh logins:
+
+```nix
+security.pam.services.sshd.enableGnomeKeyring = true;
+```
+
+`pam_gnome_keyring` captures the password during authentication and
+unlocks the login keyring when the session opens. Key-auth logins
+carry no password and do not unlock; once unlocked, the keyring stays
+unlocked while the daemon runs.
+
+If the keyring password itself is unknown (no password opens it),
+replace the keyring with a fresh one keyed to the ssh password:
+
+```shell
+mv ~/.local/share/keyrings/login.keyring ~/.local/share/keyrings/login.keyring.old
+pkill -f gnome-keyring-daemon
+printf '%s\n' 'SSH_PASSWORD' | gnome-keyring-daemon --unlock
+busctl --user get-property org.freedesktop.secrets /org/freedesktop/secrets/collection/login org.freedesktop.Secret.Collection Locked
+```
+
+The last command should report `b false`. `--unlock` creates the login
+keyring if it does not exist. Keep the renamed old keyring: its
+contents are unrecoverable without the old password, but the file
+costs nothing. Secrets encrypted under the old key (e.g. Chrome
+account tokens) must be recreated - sign in once more after the reset.
+
+## Portals without a Desktop Session
+
+`xdg-desktop-portal` picks its backends from a config file named after
+`$XDG_CURRENT_DESKTOP`. With no desktop session there is no match and
+no backends, so interfaces such as `Secret` and `GlobalShortcuts` are
+missing. The common `portals.conf` is the fallback read in that case:
+
+```nix
+xdg.portal.config.common = {
+  default = ["gnome" "gtk"];
+  "org.freedesktop.impl.portal.Secret" = ["gnome-keyring"];
+};
+```
+
+The Secret portal is only provided by the gnome-keyring backend, hence
+the explicit mapping. Restart the running portal after switching so it
+re-reads its config:
+
+```shell
+systemctl --user restart xdg-desktop-portal.service
+```
+
+The gnome backend cannot activate without an active graphical session;
+the portal falls through to the gtk backend for the rest.
+
+## Chrome over waypipe
+
+Chrome survives a `Ctrl-C` of waypipe with a dead Wayland connection
+and then blocks new launches ("Opening in existing browser session").
+Clean up the leftover process with a plain ssh command - no waypipe
+needed (the bracket pattern stops `pkill` from matching its own
+shell):
+
+```shell
+ssh <host> "pkill -f '[g]oogle-chrome'"
+```
+
+Close the window and exit instead of lingering in the background with
+`--disable-background-mode`. For speed over the pipe, waypipe
+compression and video encoding plus tamer Chrome flags help:
+
+```shell
+waypipe --compress zstd --video=h264 ssh <host> \
+  "google-chrome --disable-gpu-compositing --disable-frame-rate-limit"
+```
+
+#### References
+
+- [waypipe](https://gitlab.freedesktop.org/mstoeckl/waypipe/)
+- [Wayland](https://wayland.freedesktop.org/)
