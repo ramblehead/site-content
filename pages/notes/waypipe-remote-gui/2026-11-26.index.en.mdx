@@ -22,8 +22,8 @@ but such sessions miss parts of a normal desktop environment:
 * the D-Bus activated `xdg-desktop-portal` has no desktop session and
   loads no portal backends.
 
-The sections below address these one by one. They were tested on
-NixOS 26.05 with the OpenSSH agent from home-manager.
+The sections below address these one by one. The generic hints were
+tested on NixOS 26.05 and Debian 13 hosts.
 
 ## SSH Agent for Non-Login Shells
 
@@ -59,25 +59,16 @@ Match exec "test -z \"$SSH_AUTH_SOCK\""
 exec` guard applies it only when no agent is already in the
 environment, preserving forwarded agents.
 
-On NixOS the agent itself comes from home-manager
-(`services.ssh-agent.enable`), and the file is generated with
-`programs.ssh.settings`.
-
 ## Unlocking the Keyring
 
 Headless sessions inherit a locked login keyring, so apps cannot
 decrypt stored tokens (Chrome logs "Failed to decrypt token") and the
-Secret portal cannot serve. On NixOS, unlock the keyring on password
-ssh logins:
-
-```nix
-security.pam.services.sshd.enableGnomeKeyring = true;
-```
-
-`pam_gnome_keyring` captures the password during authentication and
-unlocks the login keyring when the session opens. Key-auth logins
-carry no password and do not unlock; once unlocked, the keyring stays
-unlocked while the daemon runs.
+Secret portal cannot serve. The fix is to unlock the keyring when the
+ssh session opens via `pam_gnome_keyring`, which captures the password
+during authentication and unlocks the login keyring (see the NixOS
+section at the end for the one-line switch). Key-auth logins carry no
+password and do not unlock; once unlocked, the keyring stays unlocked
+while the daemon runs.
 
 If the keyring password itself is unknown (no password opens it),
 replace the keyring with a fresh one keyed to the ssh password:
@@ -100,18 +91,18 @@ account tokens) must be recreated - sign in once more after the reset.
 `xdg-desktop-portal` picks its backends from a config file named after
 `$XDG_CURRENT_DESKTOP`. With no desktop session there is no match and
 no backends, so interfaces such as `Secret` and `GlobalShortcuts` are
-missing. The common `portals.conf` is the fallback read in that case:
+missing. The common `portals.conf` is the fallback read in that case;
+write it to `/etc/xdg/xdg-desktop-portal/portals.conf`:
 
-```nix
-xdg.portal.config.common = {
-  default = ["gnome" "gtk"];
-  "org.freedesktop.impl.portal.Secret" = ["gnome-keyring"];
-};
+```ini
+[preferred]
+default=gnome;gtk
+org.freedesktop.impl.portal.Secret=gnome-keyring
 ```
 
 The Secret portal is only provided by the gnome-keyring backend, hence
-the explicit mapping. Restart the running portal after switching so it
-re-reads its config:
+the explicit mapping. Restart the running portal after changing the
+file so it re-reads its config:
 
 ```shell
 systemctl --user restart xdg-desktop-portal.service
@@ -139,6 +130,65 @@ compression and video encoding plus tamer Chrome flags help:
 ```shell
 waypipe --compress zstd --video=h264 ssh <host> \
   "google-chrome --disable-gpu-compositing --disable-frame-rate-limit"
+```
+
+## NixOS Configuration
+
+The generic pieces above map to the following NixOS and home-manager
+options.
+
+home-manager provides the agent and its shell exports:
+
+```nix
+services.ssh-agent.enable = true;
+
+programs.bash.initExtra = ''
+  if [ -z "$SSH_AUTH_SOCK" -o -z "$SSH_CONNECTION" ]; then
+    export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/ssh-agent"
+  fi
+'';
+
+programs.ssh = {
+  enable = true;
+  enableDefaultConfig = false;
+  extraOptionOverrides = {
+    AddKeysToAgent = "yes";
+    IdentityFile = [
+      "~/.ssh/id_example_one"
+      "~/.ssh/id_example_two"
+    ];
+  };
+  settings.default-agent = {
+    header = ''Match exec "test -z \"$SSH_AUTH_SOCK\""'';
+    IdentityAgent = "\${XDG_RUNTIME_DIR}/ssh-agent";
+  };
+};
+```
+
+`services.ssh-agent.enable` starts the agent at
+`$XDG_RUNTIME_DIR/ssh-agent` and exports `SSH_AUTH_SOCK` in
+`~/.profile`; `programs.bash.initExtra` covers non-login shells.
+`programs.ssh` generates `~/.ssh/config` (`enableDefaultConfig =
+false` skips home-manager's deprecated default `Host *` block).
+
+On the NixOS side, the sshd PAM keyring unlock and the portal
+fallback:
+
+```nix
+security.pam.services.sshd.enableGnomeKeyring = true;
+
+xdg.portal.config.common = {
+  default = ["gnome" "gtk"];
+  "org.freedesktop.impl.portal.Secret" = ["gnome-keyring"];
+};
+```
+
+Prerequisites: `services.gnome.gnome-keyring.enable = true` provides
+the keyring daemon, the PAM module, and the Secret portal backend.
+After rebuilding, restart the portal so it picks up the new config:
+
+```shell
+systemctl --user restart xdg-desktop-portal.service
 ```
 
 #### References
